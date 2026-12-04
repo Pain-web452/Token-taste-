@@ -1,54 +1,115 @@
 const fs = require('fs');
+const path = require('path');
 const express = require('express');
 const bodyParser = require('body-parser');
 const session = require('express-session');
 const fca = require('ws3-fca');
 
 const app = express();
-const PORT = 3000;
+const PORT = process.env.PORT || 3000;
+
+// Use /tmp on cloud platforms if writable, fallback to current dir
+const DATA_DIR = fs.existsSync('/tmp') ? '/tmp' : __dirname;
+const dataPath = (file) => path.join(DATA_DIR, file);
 
 // Middleware & session
 app.use(bodyParser.urlencoded({ extended: true }));
 app.use(session({
-  secret: 'darkstar-secret-key',
+  secret: process.env.SESSION_SECRET || 'darkstar-secret-key',
   resave: false,
   saveUninitialized: true
 }));
 
 // Data store files & variables
-let botConfig = {};
+let botConfig = {
+  adminID: String(process.env.ADMIN_ID || '').trim(),
+  prefix: String(process.env.BOT_PREFIX || '!').trim() || '!'
+};
 let lockedGroups = {};
 let lockedNicknames = {};
 let bannedUsers = [];
 let groupRules = {};
 let mutedGroups = new Set();
-let startTime = Date.now();
+const startTime = Date.now();
+let apiInstance = null;
 
 // Load persistent data
 function loadData() {
   try {
-    lockedGroups = JSON.parse(fs.readFileSync('groupLocks.json', 'utf8'));
-    lockedNicknames = JSON.parse(fs.readFileSync('nicknameLocks.json', 'utf8'));
-    bannedUsers = JSON.parse(fs.readFileSync('bannedUsers.json', 'utf8'));
-    groupRules = JSON.parse(fs.readFileSync('groupRules.json', 'utf8'));
-    botConfig = JSON.parse(fs.readFileSync('botConfig.json', 'utf8'));
-  } catch {
-    // ignore missing or corrupt files
+    if (fs.existsSync(dataPath('groupLocks.json'))) {
+      lockedGroups = JSON.parse(fs.readFileSync(dataPath('groupLocks.json'), 'utf8'));
+    }
+    if (fs.existsSync(dataPath('nicknameLocks.json'))) {
+      lockedNicknames = JSON.parse(fs.readFileSync(dataPath('nicknameLocks.json'), 'utf8'));
+    }
+    if (fs.existsSync(dataPath('bannedUsers.json'))) {
+      bannedUsers = JSON.parse(fs.readFileSync(dataPath('bannedUsers.json'), 'utf8'));
+    }
+    if (fs.existsSync(dataPath('groupRules.json'))) {
+      groupRules = JSON.parse(fs.readFileSync(dataPath('groupRules.json'), 'utf8'));
+    }
+    if (fs.existsSync(dataPath('botConfig.json'))) {
+      const cfg = JSON.parse(fs.readFileSync(dataPath('botConfig.json'), 'utf8'));
+      botConfig = {
+        adminID: cfg.adminID || botConfig.adminID || '',
+        prefix: cfg.prefix || botConfig.prefix || '!'
+      };
+    }
+  } catch (err) {
+    console.error('⚠️ Error loading saved data:', err.message);
   }
 }
 
 // Save persistent data
 function saveData() {
-  fs.writeFileSync('groupLocks.json', JSON.stringify(lockedGroups, null, 2));
-  fs.writeFileSync('nicknameLocks.json', JSON.stringify(lockedNicknames, null, 2));
-  fs.writeFileSync('bannedUsers.json', JSON.stringify(bannedUsers, null, 2));
-  fs.writeFileSync('groupRules.json', JSON.stringify(groupRules, null, 2));
-  fs.writeFileSync('botConfig.json', JSON.stringify(botConfig, null, 2));
+  try {
+    fs.writeFileSync(dataPath('groupLocks.json'), JSON.stringify(lockedGroups, null, 2));
+    fs.writeFileSync(dataPath('nicknameLocks.json'), JSON.stringify(lockedNicknames, null, 2));
+    fs.writeFileSync(dataPath('bannedUsers.json'), JSON.stringify(bannedUsers, null, 2));
+    fs.writeFileSync(dataPath('groupRules.json'), JSON.stringify(groupRules, null, 2));
+    fs.writeFileSync(dataPath('botConfig.json'), JSON.stringify(botConfig, null, 2));
+  } catch (err) {
+    console.error('⚠️ Error saving data:', err.message);
+  }
+}
+
+// Resolve appstate from file first, then APPSTATE_JSON env var
+function getAppState() {
+  const filePath = dataPath('appstate.json');
+
+  if (fs.existsSync(filePath)) {
+    try {
+      const parsedFromFile = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (Array.isArray(parsedFromFile) && parsedFromFile.length > 0) {
+        return parsedFromFile;
+      }
+    } catch (err) {
+      console.error('⚠️ Invalid appstate.json on disk, checking APPSTATE_JSON env:', err.message);
+    }
+  }
+
+  if (process.env.APPSTATE_JSON) {
+    try {
+      const parsedFromEnv = JSON.parse(process.env.APPSTATE_JSON);
+      if (Array.isArray(parsedFromEnv) && parsedFromEnv.length > 0) {
+        try {
+          fs.writeFileSync(filePath, JSON.stringify(parsedFromEnv, null, 2));
+        } catch {}
+        console.log('🔑 Loaded appstate from APPSTATE_JSON environment variable.');
+        return parsedFromEnv;
+      }
+      throw new Error('APPSTATE_JSON must be a non-empty array');
+    } catch (err) {
+      console.error('❌ Failed to parse APPSTATE_JSON env variable:', err.message);
+    }
+  }
+
+  return null;
 }
 
 // Authentication middleware
 function checkAuth(req, res, next) {
-  if (req.session.authenticated) return next();
+  if (req.session && req.session.authenticated) return next();
   res.redirect('/login');
 }
 
@@ -76,7 +137,8 @@ app.get('/login', (req, res) => {
 // Login POST
 app.post('/login', (req, res) => {
   const pass = req.body.pass;
-  if (pass === 'admin123') {  // Change password here
+  const adminPass = process.env.PANEL_PASSWORD || 'admin123';
+  if (pass === adminPass) {
     req.session.authenticated = true;
     res.redirect('/');
   } else {
@@ -153,14 +215,19 @@ app.get('/', checkAuth, (req, res) => {
 
 // Configure bot & start
 app.post('/configure', checkAuth, (req, res) => {
-  const { adminID, prefix, appstate } = req.body;
+  const adminID = String(req.body.adminID || '').trim();
+  const prefix = String(req.body.prefix || '!').trim() || '!';
+  const appstate = req.body.appstate;
+
   try {
     const parsed = JSON.parse(appstate);
-    if (!Array.isArray(parsed)) throw new Error('Appstate must be an array');
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      throw new Error('Appstate must be a non-empty array');
+    }
 
     botConfig = { adminID, prefix };
     saveData();
-    fs.writeFileSync('appstate.json', JSON.stringify(parsed, null, 2));
+    fs.writeFileSync(dataPath('appstate.json'), JSON.stringify(parsed, null, 2));
     startBot();
 
     res.send('<h2 style="color:lime;text-align:center;">✅ Bot started/restarted. Check your console logs.<br><a href="/">Go Back</a></h2>');
@@ -172,38 +239,42 @@ app.post('/configure', checkAuth, (req, res) => {
 // Stop bot
 app.get('/stop', checkAuth, (req, res) => {
   res.send('<h2 style="color:#f00;text-align:center;">🔴 Stopping bot...</h2>');
-  process.exit(0);
+  setTimeout(() => process.exit(0), 500);
 });
 
-function sendWelcome(api, threadID, userID) {
-  const msg = `👋 Welcome to the group, @${userID}! Please read the rules and enjoy!`;
-  api.sendMessage(msg, threadID, err => { if (err) console.error('Welcome message error:', err); });
-}
+function sendWelcome(api, threadID, addedParticipant) {
+  const userID = typeof addedParticipant === 'object'
+    ? (addedParticipant.userFbId || addedParticipant.id || '')
+    : addedParticipant;
+  if (!userID) return;
 
-function lockAllNicknames(api, threadID, lockedNick) {
-  api.getThreadInfo(threadID, (err, info) => {
-    if (err || !info || !info.participantIDs) return;
-    info.participantIDs.forEach(userID => {
-      api.changeNickname(lockedNick, threadID, userID, err => {
-        if (err) console.error(`Nickname set failed for ${userID}:`, err);
-        else console.log(`Nickname set for ${userID}`);
-      });
-    });
+  const msg = `👋 Welcome to the group, @${userID}! Please read the rules and enjoy!`;
+  api.sendMessage(msg, threadID, err => {
+    if (err) console.error('Welcome message error:', err);
   });
 }
 
-let apiInstance = null;
+async function lockAllNicknames(api, threadID, lockedNick) {
+  api.getThreadInfo(threadID, async (err, info) => {
+    if (err || !info || !Array.isArray(info.participantIDs)) return;
+    for (const userID of info.participantIDs) {
+      api.changeNickname(lockedNick, threadID, userID, nickErr => {
+        if (nickErr) console.error(`Nickname set failed for ${userID}:`, nickErr);
+      });
+      await new Promise(resolve => setTimeout(resolve, 400));
+    }
+  });
+}
 
 function startBot() {
   if (apiInstance) {
     try { apiInstance.logout(); } catch {}
+    apiInstance = null;
   }
 
-  let appState;
-  try {
-    appState = JSON.parse(fs.readFileSync('appstate.json', 'utf8'));
-  } catch (e) {
-    return console.error('❌ Failed to load appstate.json:', e.message);
+  const appState = getAppState();
+  if (!appState) {
+    return console.error('❌ No valid appstate found in file or APPSTATE_JSON env variable.');
   }
 
   fca.login(appState, (err, api) => {
@@ -212,17 +283,19 @@ function startBot() {
     apiInstance = api;
     api.setOptions({ listenEvents: true });
 
-    api.getUserInfo(api.getCurrentUserID(), (err, info) => {
-      if (!err && info) {
-        console.log(`🤖 Logged in as: ${info[api.getCurrentUserID()].name}`);
+    const currentUserID = api.getCurrentUserID();
+    api.getUserInfo(currentUserID, (infoErr, info) => {
+      if (!infoErr && info && info[currentUserID]) {
+        console.log(`🤖 Logged in as: ${info[currentUserID].name}`);
       }
     });
 
-    api.listenMqtt(async (err, event) => {
-      if (err) return console.error('❌ Listen error:', err);
+    api.listenMqtt((listenErr, event) => {
+      if (listenErr) return console.error('❌ Listen error:', listenErr);
+      if (!event) return;
 
-      const threadID = event.threadID;
-      const senderID = event.senderID;
+      const threadID = String(event.threadID || '');
+      const senderID = String(event.senderID || '');
 
       if (bannedUsers.includes(senderID)) return;
 
@@ -233,18 +306,18 @@ function startBot() {
 
         if (msg.startsWith(botConfig.prefix)) {
           const args = msg.slice(botConfig.prefix.length).trim().split(/\s+/);
-          const command = args[0].toLowerCase();
-
+          const command = (args[0] || '').toLowerCase();
           const isAdmin = senderID === botConfig.adminID;
 
           switch (command) {
             case 'ping':
               api.sendMessage('✅ Pong!', threadID);
               break;
-            case 'uptime':
+            case 'uptime': {
               const uptimeSec = Math.floor((Date.now() - startTime) / 1000);
               api.sendMessage(`⏱️ Bot uptime: ${uptimeSec} seconds`, threadID);
               break;
+            }
             case 'help':
               api.sendMessage(
                 `🔧 Commands:
@@ -291,8 +364,8 @@ ${botConfig.prefix}showrules`,
                 if (!groupName) return api.sendMessage('⚠️ Usage: grouplock on <name>', threadID);
                 lockedGroups[threadID] = groupName;
                 saveData();
-                api.setTitle(groupName, threadID, err => {
-                  if (err) api.sendMessage('❌ Failed to set group name.', threadID);
+                api.setTitle(groupName, threadID, titleErr => {
+                  if (titleErr) api.sendMessage('❌ Failed to set group name.', threadID);
                   else api.sendMessage(`✅ Group name locked as "${groupName}"`, threadID);
                 });
               } else if (args[1] === 'off') {
@@ -312,89 +385,3 @@ ${botConfig.prefix}showrules`,
               if (!args[1]) return api.sendMessage('⚠️ Usage: ban <userID>', threadID);
               if (!bannedUsers.includes(args[1])) {
                 bannedUsers.push(args[1]);
-                saveData();
-                api.sendMessage(`🚫 User ${args[1]} banned.`, threadID);
-              } else {
-                api.sendMessage('ℹ️ User already banned.', threadID);
-              }
-              break;
-            case 'unban':
-              if (!isAdmin) return api.sendMessage('❌ Sirf admin use kar sakta hai.', threadID);
-              if (!args[1]) return api.sendMessage('⚠️ Usage: unban <userID>', threadID);
-              const idx = bannedUsers.indexOf(args[1]);
-              if (idx > -1) {
-                bannedUsers.splice(idx, 1);
-                saveData();
-                api.sendMessage(`✅ User ${args[1]} unbanned.`, threadID);
-              } else {
-                api.sendMessage('ℹ️ User not found in ban list.', threadID);
-              }
-              break;
-            case 'mute':
-              if (!isAdmin) return api.sendMessage('❌ Sirf admin use kar sakta hai.', threadID);
-              if (args[1] === 'on') {
-                mutedGroups.add(threadID);
-                api.sendMessage('🔇 Group muted.', threadID);
-              } else if (args[1] === 'off') {
-                mutedGroups.delete(threadID);
-                api.sendMessage('🔈 Group unmuted.', threadID);
-              } else {
-                api.sendMessage('⚠️ Usage: mute on/off', threadID);
-              }
-              break;
-            case 'rules':
-              if (!isAdmin) return api.sendMessage('❌ Sirf admin use kar sakta hai.', threadID);
-              if (args.length < 2) return api.sendMessage('⚠️ Usage: rules <text>', threadID);
-              const ruleText = args.slice(1).join(' ');
-              groupRules[threadID] = ruleText;
-              saveData();
-              api.sendMessage('✅ Group rules updated.', threadID);
-              break;
-            case 'showrules':
-              if (groupRules[threadID]) {
-                api.sendMessage(`📜 Group Rules:\n${groupRules[threadID]}`, threadID);
-              } else {
-                api.sendMessage('ℹ️ No rules set for this group.', threadID);
-              }
-              break;
-            default:
-              api.sendMessage(`❓ Unknown command. Use ${botConfig.prefix}help for help.`, threadID);
-          }
-        }
-      }
-
-      // Enforce locked group name
-      if (event.logMessageType === 'log:thread-name') {
-        const lockedName = lockedGroups[event.threadID];
-        if (lockedName && event.logMessageData.name !== lockedName) {
-          api.setTitle(lockedName, event.threadID, err => {
-            if (!err) api.sendMessage(`🔐 Group name lock active. Resetting name to "${lockedName}".`, event.threadID);
-          });
-        }
-      }
-
-      // Enforce locked nickname
-      if (event.logMessageType === 'log:thread-nickname') {
-        const lockedNick = lockedNicknames[event.threadID];
-        const userID = event.logMessageData.participant_id;
-        const changerID = event.author;
-        if (lockedNick && changerID !== botConfig.adminID) {
-          api.changeNickname(lockedNick, event.threadID, userID, err => {
-            if (!err) api.sendMessage(`🔐 Nickname lock active. Resetting nickname of user to "${lockedNick}".`, event.threadID);
-          });
-        }
-      }
-
-      // Welcome new participant
-      if (event.logMessageType === 'log:subscribe') {
-        sendWelcome(api, event.threadID, event.logMessageData.addedParticipants[0]);
-      }
-    });
-  });
-}
-
-loadData();
-
-app.listen(PORT, () => {
-  console.log(`🚀 DARKSTAR TOOL running at http://localhost:${PORT}`);
-});
