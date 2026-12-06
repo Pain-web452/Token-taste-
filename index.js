@@ -20,7 +20,7 @@ app.get('/', (req, res) => {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>(HENRY-X) - Bot</title>
+  <title>(PETER X- Bot</title>
   <style>
     body {
       font-family: Arial, sans-serif;
